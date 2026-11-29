@@ -47,13 +47,16 @@ static D_ParserTables *tables_for(const char *grammar) {
   g->scanner_block_size = 0;
   strcpy(g->grammar_ident, "gram");
   g->write_pathname = (char *)"-";
-  char *copy = strdup(grammar);
+  /* MALLOC / FREE, not strdup / free: d.h maps them for every build mode
+     (under D_USE_GC, free is poisoned and FREE is GC_FREE). */
+  char *copy = (char *)MALLOC(strlen(grammar) + 1);
+  strcpy(copy, grammar);
   mkdparse_from_string(g, copy);
   unsigned char *buf = NULL;
   unsigned int len = 0;
   int rc = write_binary_tables_to_string(g, &buf, &len);
   free_D_Grammar(g);
-  free(copy);
+  FREE(copy);
   if (rc < 0) return NULL;
   BinaryTables *bt = read_binary_tables_from_string(buf, len, NULL, NULL);
   return bt ? bt->parser_tables_gram : NULL;
