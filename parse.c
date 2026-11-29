@@ -992,15 +992,47 @@ int resolve_amb_greedy(D_Parser *dp, int n, D_ParseNode **v) {
   return selected_node;
 }
 
-/* return -1 for x, 1 for y and 0 if they are ambiguous */
-static int cmp_pnodes(Parser *p, PNode *x, PNode *y) {
+static int production_of(D_Reduction *r) {
+  if (!r || r->action_index < D_RULE_INDEX_BASE) return -1;
+  return r->action_index - D_RULE_INDEX_BASE - r->symbol * D_RULE_INDEX_SCALE;
+}
+
+/* Reports a choice between two parse nodes to disambiguation_fn. */
+static void report_choice(Parser *p, D_DisambiguationKind kind, PNode *kept, PNode *dropped) {
+  D_Disambiguation d;
+  if (!p->user.disambiguation_fn) return;
+  d.kind = kind;
+  d.kept_symbol = kept->parse_node.symbol;
+  d.kept_production = production_of(kept->reduction);
+  d.dropped_symbol = dropped->parse_node.symbol;
+  d.dropped_production = production_of(dropped->reduction);
+  if (kind == D_DISAMB_STACK_PRIORITY) {
+    d.kept_priority = kept->op_priority;
+    d.dropped_priority = dropped->op_priority;
+  } else {
+    d.kept_priority = kept->priority;
+    d.dropped_priority = dropped->priority;
+  }
+  d.start_loc = dropped->parse_node.start_loc;
+  d.end = dropped->parse_node.end;
+  d.child_position = -1;
+  p->user.disambiguation_fn((D_Parser *)p, &d);
+}
+
+/* return -1 for x, 1 for y and 0 if they are ambiguous; *kind says which
+   rule decided */
+static int cmp_pnodes(Parser *p, PNode *x, PNode *y, D_DisambiguationKind *kind) {
   uint r = 0;
   if (!p->user.dont_use_deep_priorities_for_disambiguation && x->assoc && y->assoc) {
+    *kind = D_DISAMB_DEEP_PRIORITY;
     if ((r = cmp_priorities(p, x, y))) return r;
   }
-  if (!p->user.dont_use_greediness_for_disambiguation)
+  if (!p->user.dont_use_greediness_for_disambiguation) {
+    *kind = D_DISAMB_GREEDINESS;
     if ((r = cmp_greediness(p, x, y))) return r;
+  }
   if (!p->user.dont_use_height_for_disambiguation) {
+    *kind = D_DISAMB_HEIGHT;
     if (x->height < y->height) return -1;
     if (x->height > y->height) return 1;
   }
@@ -1079,6 +1111,20 @@ static PNode *make_PNode(Parser *p, uint hash, int symbol, d_loc_t *start_loc, c
         PNode *child = new_pn->children.v[i];
         if (child->assoc && new_pn->assoc &&
             !check_child(new_pn->priority, new_pn->assoc, child->priority, child->assoc, i == 0, i == n - 1)) {
+          if (p->user.disambiguation_fn) {
+            D_Disambiguation d;
+            d.kind = D_DISAMB_RULE_PRIORITY;
+            d.kept_symbol = child->parse_node.symbol;
+            d.kept_production = production_of(child->reduction);
+            d.kept_priority = child->priority;
+            d.dropped_symbol = symbol;
+            d.dropped_production = production_of(r);
+            d.dropped_priority = new_pn->priority;
+            d.start_loc = *start_loc;
+            d.end = e;
+            d.child_position = i == 0 ? 0 : 1;
+            p->user.disambiguation_fn((D_Parser *)p, &d);
+          }
           free_PNode(p, new_pn);
           return NULL;
         }
@@ -1128,7 +1174,13 @@ static PNode *add_PNode(Parser *p, int symbol, d_loc_t *start_loc, char *e, PNod
   match = find_PNode(p, start_loc->s, e, symbol, scope, st, new_pn, &hash);
   if (match) old_pn = match;
   p->compares++;
-  switch (cmp_pnodes(p, new_pn, old_pn)) {
+  D_DisambiguationKind why = D_DISAMB_HEIGHT;
+  int cmp = cmp_pnodes(p, new_pn, old_pn, &why);
+  if (cmp && p->user.disambiguation_fn) {
+    if (cmp < 0) report_choice(p, why, new_pn, old_pn);
+    else report_choice(p, why, old_pn, new_pn);
+  }
+  switch (cmp) {
     case 0:
       if (!match) {
         /* Ambiguous, but the symbol table or threaded state differs: keep a separate
@@ -1472,7 +1524,22 @@ static void reduce_one(Parser *p, Reduction *r) {
           if (path->v[r->new_depth]->sns.v[j] == r->new_snode) break;
         if (j >= path->v[r->new_depth]->sns.n) continue;
       }
-      if (check_path_priorities(path)) continue;
+      if (check_path_priorities(path)) {
+        if (p->user.disambiguation_fn) {
+          D_Disambiguation d;
+          d.kind = D_DISAMB_OPERATOR_PRIORITY;
+          d.kept_symbol = d.kept_production = -1;
+          d.dropped_symbol = r->reduction->symbol;
+          d.dropped_production = production_of(r->reduction);
+          d.kept_priority = 0;
+          d.dropped_priority = r->reduction->op_priority;
+          d.start_loc = path->v[n - 1]->pn->parse_node.start_loc;
+          d.end = sn->loc.s;
+          d.child_position = -1;
+          p->user.disambiguation_fn((D_Parser *)p, &d);
+        }
+        continue;
+      }
       p->reductions++;
       last_pn = path->v[0]->pn;
       first_z = path->v[n - 1];
@@ -1567,6 +1634,7 @@ static void cmp_stacks(Parser *p) {
           (b->snode->state->reduces_to != a->snode->state - p->t->state))
         continue;
       if (az->pn->op_priority > bz->pn->op_priority) {
+        report_choice(p, D_DISAMB_STACK_PRIORITY, az->pn, bz->pn);
         DBG(printf("DELETE "); print_stack(p, b->snode, 0); printf("\n"));
         *bl = b->next;
         unref_sn(p, b->snode);
@@ -1575,6 +1643,7 @@ static void cmp_stacks(Parser *p) {
         break;
       }
       if (az->pn->op_priority < bz->pn->op_priority) {
+        report_choice(p, D_DISAMB_STACK_PRIORITY, bz->pn, az->pn);
         DBG(printf("DELETE "); print_stack(p, a->snode, 0); printf("\n"));
         *al = a->next;
         unref_sn(p, a->snode);

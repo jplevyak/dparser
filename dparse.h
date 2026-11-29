@@ -31,6 +31,36 @@ typedef void (*D_SyntaxErrorFn)(struct D_Parser *);
 typedef struct D_ParseNode *(*D_AmbiguityFn)(struct D_Parser *, int n, struct D_ParseNode **v);
 typedef void (*D_FreeNodeFn)(struct D_ParseNode *d);
 
+/* Disambiguation the parser does by itself, before anything reaches
+   ambiguity_fn (D_Parser.disambiguation_fn): operator priority and
+   associativity, rule priority, greediness, tree height.  Reported so a
+   tool can explain why a parse looks the way it does. */
+typedef enum D_DisambiguationKind {
+  D_DISAMB_OPERATOR_PRIORITY = 1, /* a reduction violating operator ($binary_left ...) priority / associativity was not made */
+  D_DISAMB_RULE_PRIORITY = 2,     /* a derivation was not made: its first or last child's rule priority /
+                                     associativity ($left N ...) may not appear there; "kept" is that child */
+  D_DISAMB_DEEP_PRIORITY = 3,     /* of two derivations of a span, the lower (deep) rule priority lost */
+  D_DISAMB_GREEDINESS = 4,        /* ... the less greedy one lost */
+  D_DISAMB_HEIGHT = 5,            /* ... the taller one lost */
+  D_DISAMB_STACK_PRIORITY = 6     /* of two stacks with binary operators on top, the lower priority one was dropped */
+} D_DisambiguationKind;
+typedef struct D_Disambiguation {
+  D_DisambiguationKind kind;
+  /* Symbols and productions (as d_get_production numbers them); -1 when
+     there is none.  OPERATOR_PRIORITY has only the dropped reduction. */
+  int kept_symbol, kept_production;
+  int dropped_symbol, dropped_production;
+  /* The priorities that decided (operator or rule priority), when one did. */
+  int kept_priority, dropped_priority;
+  /* The span decided. */
+  d_loc_t start_loc;
+  char *end;
+  /* RULE_PRIORITY: which child could not appear there (0 the first, 1 the
+     last); -1 otherwise. */
+  int child_position;
+} D_Disambiguation;
+typedef void (*D_DisambiguationFn)(struct D_Parser *, const D_Disambiguation *);
+
 /* Threaded state: an immutable value per parse path, flowing left to right.
    Values are interned (equal values share one pointer) and owned by the
    parser, which frees them in free_D_Parser.  With D_Parser.state_fns NULL,
@@ -69,6 +99,9 @@ typedef struct D_Parser {
   /* threaded state (not copied to subparsers) */
   D_StateFns *state_fns;
   void *initial_state;
+  /* Optional: told of each disambiguation decision (see D_Disambiguation).
+     Not copied to subparsers; NULL costs a pointer test per decision. */
+  D_DisambiguationFn disambiguation_fn;
 } D_Parser;
 
 typedef struct D_ParseNode {
